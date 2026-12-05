@@ -418,14 +418,54 @@ local function writeState()
     writeFile(STATE_FILE, json.encode(state))
 end
 
+local artState = { url = "", atlas = "", recordCreated = false }
+
+local function applyAlbumArtToTweakDB(atlas)
+    pcall(function()
+        local iconId = "UIIcon.SpotiPunkFM_LiveArt"
+        if not artState.recordCreated then
+            TweakDB:CloneRecord(iconId, "UIIcon.ICEMinor")
+            artState.recordCreated = true
+        end
+        TweakDB:SetFlat(iconId .. ".atlasResourcePath", atlas)
+        TweakDB:SetFlat(iconId .. ".atlasPartName", "full")
+        local stationTdb = (rt.radio and rt.radio.tdbName) or "RadioStation.SpotiPunk FM_custom"
+        TweakDB:SetFlat(stationTdb .. ".icon", iconId)
+        if rt.radio then
+            rt.radio.icon = iconId
+        end
+    end)
+end
+
+local function pollAlbumArt()
+    if not (rt.np and rt.np.album_art_url and rt.np.album_art_url ~= "") then return end
+    local url = rt.np.album_art_url
+    if url ~= artState.url then
+        artState.url = url
+        artState.atlas = ""
+    end
+    if artState.atlas ~= "" then return end
+    pcall(function()
+        if not RedIMG or not RedIMG.IsAvailable() then return end
+        local spec = RedIMG.WithMax(url, 512, 512)
+        local atlas = RedIMG.PrepareDocImage(spec)
+        if atlas and atlas ~= "" then
+            artState.atlas = atlas
+            applyAlbumArtToTweakDB(atlas)
+        end
+    end)
+end
+
 local function readNowPlaying()
     local txt = readFile(NOW_PLAYING_FILE)
-    if not txt or txt == rt.npRaw then return end
-    local ok, data = pcall(json.decode, txt)
-    if ok and type(data) == "table" then
-        rt.np = data
-        rt.npRaw = txt
+    if txt and txt ~= rt.npRaw then
+        local ok, data = pcall(json.decode, txt)
+        if ok and type(data) == "table" then
+            rt.np = data
+            rt.npRaw = txt
+        end
     end
+    pollAlbumArt()
 end
 
 -- Puts the current Spotify track into RadioExt's "now playing" slot, so the
@@ -550,12 +590,35 @@ local function hook(kind, class, method, fn)
     if not ok then log("Could not hook " .. key .. ": " .. tostring(err)) end
 end
 
+local function applyAlbumArtToPopup(controller)
+    if artState.atlas == "" or not stationPlaying() then return end
+    local ok, err = pcall(function()
+        if not controller or not controller.icon then
+            error("controller.icon is nil")
+        end
+        inkImageRef.SetAtlasResource(controller.icon, ResRef.FromString(artState.atlas))
+        inkImageRef.SetTexturePart(controller.icon, CName.new("full"))
+        inkWidgetRef.SetVisible(controller.icon, true)
+        inkWidgetRef.SetOpacity(controller.icon, 1.0)
+    end)
+    if not ok then
+        inputLog("art error: " .. tostring(err))
+    else
+        inputLog("art applied: " .. artState.atlas)
+    end
+end
+
 local function installInputHooks()
     hook("before", "PlayerPuppet", "OnAction", onPlayerAction)
     -- RadioExt hooks SetupData too, so it exists in 2.5. Same popup for car and pocket radio.
-    hook("after", "VehicleRadioPopupGameController", "SetupData", function()
+    hook("after", "VehicleRadioPopupGameController", "SetupData", function(self)
         rt.input.popupOpen, rt.input.popupTimer = true, 0
         inputLog("radio list opened, SpotiPunk FM " .. (stationPlaying() and "playing" or "not playing"))
+        pollAlbumArt()
+        applyAlbumArtToPopup(self)
+    end)
+    hook("after", "VehicleRadioPopupGameController", "SetTrackName", function(self)
+        applyAlbumArtToPopup(self)
     end)
     hook("before", "VehicleRadioPopupGameController", "OnClose", function()
         if rt.input.popupOpen then inputLog("radio list closed") end
@@ -774,8 +837,115 @@ registerForEvent("onDraw", function()
     if rt.ready and rt.overlayOpen then drawOverlay() end
 end)
 
+--------------------------------------------------------------------------------
+-- Now-Playing HUD popup (5-second toast under the minimap / quest tracker)
+--------------------------------------------------------------------------------
+local hudState = {
+    root = nil,
+    img = nil,
+    title = nil,
+    artist = nil,
+    lastKey = "",
+    atlasApplied = "",
+    timer = 0,
+}
+
+local function ensureNowPlayingHud()
+    if hudState.root and IsDefined(hudState.root) then return true end
+    local ok = pcall(function()
+        local inkSys = Game.GetInkSystem()
+        local hudLayer = inkSys and inkSys:GetLayer("inkHUDLayer")
+        local win = hudLayer and hudLayer:GetVirtualWindow()
+        if not win then return end
+
+        -- Remove any old copy left over from a CET mod reload
+        local old = win:GetWidgetByPathName(CName.new("SpotiPunkNowPlayingHUD"))
+        if old and IsDefined(old) then win:RemoveChild(old) end
+
+        local root = inkHorizontalPanel.new()
+        root:SetName(CName.new("SpotiPunkNowPlayingHUD"))
+        root:SetAnchor(inkEAnchor.TopRight)
+        root:SetAnchorPoint(Vector2.new({ X = 1.0, Y = 0.0 }))
+        -- Virtual canvas is 3840x2160: top=720 sits below the quest tracker (use ~470 for right under the minimap)
+        root:SetMargin(inkMargin.new({ left = 0, top = 460, right = 50, bottom = 0 }))
+        root:SetVisible(false)
+
+        local img = inkImage.new()
+        img:SetSize(Vector2.new({ X = 110, Y = 110 }))
+        img:SetFitToContent(false)
+        img:SetMargin(inkMargin.new({ left = 0, top = 0, right = 20, bottom = 0 }))
+        img:Reparent(root)
+
+        local textCol = inkVerticalPanel.new()
+        textCol:SetVAlign(inkEVerticalAlign.Center)
+        textCol:Reparent(root)
+
+        local title = inkText.new()
+        title:SetFontFamily("base\\gameplay\\gui\\fonts\\raj\\raj.inkfontfamily")
+        title:SetFontStyle(CName.new("Semi-Bold"))
+        title:SetFontSize(34)
+        title:SetTintColor(HDRColor.new({ Red = 0.96, Green = 0.96, Blue = 0.96, Alpha = 1.0 }))
+        title:Reparent(textCol)
+
+        local artist = inkText.new()
+        artist:SetFontFamily("base\\gameplay\\gui\\fonts\\raj\\raj.inkfontfamily")
+        artist:SetFontStyle(CName.new("Regular"))
+        artist:SetFontSize(26)
+        artist:SetTintColor(HDRColor.new({ Red = 0.93, Green = 0.34, Blue = 0.30, Alpha = 1.0 }))
+        artist:Reparent(textCol)
+
+        root:Reparent(win)
+        hudState.root, hudState.img, hudState.title, hudState.artist = root, img, title, artist
+    end)
+    return ok and hudState.root and IsDefined(hudState.root)
+end
+
+local function updateNowPlayingHud(dt)
+    local active = stationPlaying() and (rt.mode == "play" or rt.mode == "duck")
+    if not active then
+        if hudState.root and IsDefined(hudState.root) then
+            hudState.root:SetVisible(false)
+        end
+        return
+    end
+
+    local track = (rt.np and rt.np.track) or ""
+    local artist = (rt.np and rt.np.artist) or ""
+    if track == "" then return end
+
+    local key = track .. "|" .. artist
+    if key ~= hudState.lastKey then
+        hudState.lastKey = key
+        hudState.timer = 5.5 -- 5s visible + 0.5s fade out
+        if ensureNowPlayingHud() then
+            hudState.title:SetText(track)
+            hudState.artist:SetText(artist)
+            hudState.atlasApplied = ""
+        end
+    end
+
+    if hudState.timer > 0 and ensureNowPlayingHud() then
+        if artState.atlas ~= "" and hudState.atlasApplied ~= artState.atlas then
+            pcall(function()
+                hudState.img:SetAtlasResource(ResRef.FromString(artState.atlas))
+                hudState.img:SetTexturePart(CName.new("full"))
+            end)
+            hudState.atlasApplied = artState.atlas
+        end
+        hudState.timer = hudState.timer - dt
+        local alpha = (hudState.timer < 0.5) and math.max(0, hudState.timer / 0.5) or 1.0
+        hudState.root:SetOpacity(alpha)
+        hudState.root:SetVisible(hudState.timer > 0)
+    elseif hudState.root and IsDefined(hudState.root) then
+        hudState.root:SetVisible(false)
+    end
+end
+
 registerForEvent("onUpdate", function(delta)
     if not rt.ready then return end
+
+updateNowPlayingHud(delta)
+
 
     -- RadioExt may initialise after us, so keep looking until the station shows up.
     if not rt.radio then

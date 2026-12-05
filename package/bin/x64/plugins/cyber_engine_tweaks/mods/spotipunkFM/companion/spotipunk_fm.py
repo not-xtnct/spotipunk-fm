@@ -1596,6 +1596,8 @@ class Bridge:
         artists = ", ".join(a.get("name", "") for a in (item.get("artists") or []) if a)
         if not artists and item.get("show"):
             artists = item["show"].get("name", "")
+        images = (item.get("album") or {}).get("images") or item.get("images") or []
+        album_art_url = images[0].get("url", "") if images and isinstance(images[0], dict) else ""
         data = {
             "v": 1,
             "ts": int(self.clock()),
@@ -1611,6 +1613,7 @@ class Bridge:
             "selected_name": self.selected_name(),
             "playlists": [{"name": "Liked Songs", "uri": LIKED_SONGS}]
                          + [{"name": x["name"], "uri": x["uri"]} for x in self.playlists[:300]],
+            "album_art_url": album_art_url,
             "error": self.error,
         }
         try:
